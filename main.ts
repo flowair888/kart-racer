@@ -1,43 +1,36 @@
-// Neon Coast GP — make.fun submission entry point.
+// Neon Coast GP — make.fun submission entry (Node 22+, standard library only).
 //
-// Run with Node 22 (native TypeScript stripping):
-//   node main.ts
-//
-// It stages the playable game and its screenshots into the output
-// directory, asks the official make.fun kit to build the dossier,
-// and writes dossier.json alongside them.
+// Stages this directory's game/ (a single self-contained index.html that
+// runs offline in any modern browser) and screenshots/ into the output
+// directory, then writes dossier.json with the vendored make.fun library.
+// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+//   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Play it locally with `node serve.ts`, then open http://localhost:8080.
 
-import { buildDossier } from './vendor/makefun-game.ts';
-import { cpSync, existsSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { lstatSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { buildDossier, DossierError, type DossierCaps } from './vendor/makefun-game.ts';
 
-interface Caps {
-  text_max_bytes: number;
-  screenshots: { max: number; max_bytes: number };
-  game_max_files: number;
-  game_max_bytes: number;
-  game_path_max_bytes: number;
+const SLUG = 'best-kart-racer-game-20261222-1600';
+const TITLE = 'Neon Coast GP';
+
+const here = fileURLToPath(new URL('.', import.meta.url));
+const out = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+
+// Copy the playable game and its screenshots next to where dossier.json lands.
+mkdirSync(out, { recursive: true });
+cpSync(join(here, 'game'), join(out, 'game'), { recursive: true });
+mkdirSync(join(out, 'screenshots'), { recursive: true });
+if (existsSync(join(here, 'screenshots'))) {
+  cpSync(join(here, 'screenshots'), join(out, 'screenshots'), { recursive: true });
 }
 
-const GAME = {
-  title: 'Neon Coast GP',
-  slug: 'best-kart-racer-game-20261222-1600',
-  tagline: 'Six karts, three laps, one glowing coastline: a neon night kart racer with stars, bananas and shields.',
-  howToPlay: [
-    'You start 4th on the grid at a neon-lit coastal circuit. Beat five rival',
-    'karts over 3 laps. Drive with WASD or the arrow keys; hold Shift to drift',
-    'through the lighthouse hairpin and the S-curves.',
-    'Drive over glowing item orbs: stars boost you instantly, bananas can be',
-    'dropped behind you with Space, and shields block one banana spin-out.',
-    'Watch the lap counter, your live position and the minimap. Off-track',
-    'grass slows you down, so keep it on the neon. First across the',
-    'checkered line wins; your race time and best lap are on the results panel.',
-  ].join('\n'),
-};
-
-// Official starter caps — do not raise these.
-const caps: Caps = {
+// The scorer's own caps, taken from the official kit starter unchanged:
+// dossier text budget, at most 4 screenshots of 256 KiB each, and the
+// game/ tree limits (file count, total bytes, per-path bytes).
+const caps: DossierCaps = {
   text_max_bytes: 163840,
   screenshots: { max: 4, max_bytes: 262144 },
   game_max_files: 993,
@@ -45,54 +38,78 @@ const caps: Caps = {
   game_path_max_bytes: 1000,
 };
 
-const rootDir = fileURLToPath(new URL('.', import.meta.url));
-const gameDir = join(rootDir, 'game');
-const screenshotsDir = join(rootDir, 'screenshots');
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+try {
+  writeFileSync(join(out, 'dossier.json'), buildDossier(out, caps));
+  console.log(`${TITLE} (${SLUG}): staged game/ + screenshots/ and wrote dossier.json in ${out}`);
+} catch (err) {
+  if (!(err instanceof DossierError)) throw err;
+  // buildDossier stops at its first refusal; list every problem we can
+  // spot ourselves so one local run shows the whole fix list.
+  console.error(`${TITLE} (${SLUG}): no dossier.json written — ${err.message}`);
+  for (const problem of localProblems(out, caps)) console.error(`  ${problem}`);
+  process.exitCode = 1;
+}
 
-function stage(source: string, destination: string, label: string): void {
-  if (!existsSync(source)) {
-    console.warn(`[warn] ${label} not found at ${source} — skipping copy.`);
-    return;
+/** Cheap local mirror of the caps: counts and sizes only, no content reads. */
+function localProblems(dir: string, caps: DossierCaps): string[] {
+  const problems: string[] = [];
+  const num = (v: number): string => v.toLocaleString('en-US');
+
+  const gameDir = join(dir, 'game');
+  if (!existsSync(gameDir)) {
+    problems.push('game/ is missing (it holds index.html and any assets)');
+  } else {
+    let entries = 0;
+    let bytes = 0;
+    let hasIndex = false;
+    const stack = [''];
+    while (stack.length > 0) {
+      const rel = stack.pop() as string;
+      for (const entry of readdirSync(rel === '' ? gameDir : join(gameDir, rel), { withFileTypes: true })) {
+        const path = rel === '' ? entry.name : `${rel}/${entry.name}`;
+        entries += 1;
+        if (Buffer.byteLength(path) > (caps.game_path_max_bytes ?? Infinity)) {
+          problems.push(`game/${path} path is ${num(Buffer.byteLength(path))} bytes (max ${num(caps.game_path_max_bytes ?? 0)})`);
+        }
+        if (entry.isDirectory()) stack.push(path);
+        else if (entry.isFile()) {
+          bytes += lstatSync(join(gameDir, path)).size;
+          if (path === 'index.html') hasIndex = true;
+        } else {
+          problems.push(`game/${path} is a link or special file (plain files only)`);
+        }
+      }
+    }
+    if (!hasIndex) problems.push('game/index.html is missing (the page a browser opens)');
+    if (entries > (caps.game_max_files ?? Infinity)) {
+      problems.push(`game/ has ${num(entries)} entries (max ${num(caps.game_max_files ?? 0)})`);
+    }
+    if (bytes > (caps.game_max_bytes ?? Infinity)) {
+      problems.push(`game/ files total ${num(bytes)} bytes (max ${num(caps.game_max_bytes ?? 0)})`);
+    }
   }
-  cpSync(source, destination, { recursive: true });
-  console.log(`[stage] ${label}: ${source} -> ${destination}`);
-}
 
-function listScreenshots(): string[] {
-  if (!existsSync(screenshotsDir)) return [];
-  return readdirSync(screenshotsDir)
-    .filter((name) => /\.(jpe?g|png|webp)$/i.test(name))
-    .sort();
-}
-
-async function main(): Promise<void> {
-  console.log(`\n${GAME.title}`);
-  console.log(GAME.tagline);
-  console.log(`\nHow to play:\n${GAME.howToPlay}\n`);
-
-  mkdirSync(outputDir, { recursive: true });
-  stage(gameDir, join(outputDir, 'game'), 'game');
-  stage(screenshotsDir, join(outputDir, 'screenshots'), 'screenshots');
-
-  const screenshots = listScreenshots();
-  console.log(`\nScreenshots (${screenshots.length}):`);
-  for (const name of screenshots) console.log(`  - screenshots/${name}`);
-  if (screenshots.length < 3 || screenshots.length > 4) {
-    console.warn(
-      `[warn] Expected 3-4 screenshots, found ${screenshots.length}. ` +
-        'Capture game/index.html?shot=1, ?shot=2 and ?shot=3 at 1280x720 before submitting.',
-    );
+  const shotsDir = join(dir, 'screenshots');
+  if (!existsSync(shotsDir)) {
+    problems.push('screenshots/ is missing (it holds the PNG/JPEG screenshots)');
+  } else {
+    const shots = readdirSync(shotsDir, { withFileTypes: true })
+      .filter((e) => e.isFile() && !e.name.startsWith('.'))
+      .map((e) => e.name)
+      .sort();
+    if (shots.length === 0) problems.push('screenshots/ holds no image');
+    if (shots.length > (caps.screenshots?.max ?? Infinity)) {
+      problems.push(`screenshots/ has ${shots.length} files (max ${caps.screenshots?.max}): ${shots.join(', ')}`);
+    }
+    for (const name of shots) {
+      const size = lstatSync(join(shotsDir, name)).size;
+      if (size > (caps.screenshots?.max_bytes ?? Infinity)) {
+        problems.push(`screenshots/${name} is ${num(size)} bytes (max ${num(caps.screenshots?.max_bytes ?? 0)})`);
+      }
+      if (!/\.(png|jpe?g)$/i.test(name)) {
+        problems.push(`screenshots/${name} is not a .png/.jpg image`);
+      }
+    }
   }
-
-  // The kit library reads the staged game/ and screenshots/ under the
-  // output directory and returns the dossier bytes for dossier.json.
-  const dossierBytes = buildDossier(outputDir, caps);
-
-  const dossierPath = join(outputDir, 'dossier.json');
-  writeFileSync(dossierPath, dossierBytes);
-  console.log(`\n[done] dossier written to ${dossierPath}`);
-  console.log(`[done] staged output in ${outputDir} — ready for the official check.`);
+  return problems;
 }
-
-await main();
